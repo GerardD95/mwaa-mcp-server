@@ -14,6 +14,7 @@
 
 """Airflow REST API tools for the MWAA MCP Server via invoke_rest_api."""
 
+import httpx
 import json
 import os
 import re
@@ -35,6 +36,10 @@ from awslabs.mwaa_mcp_server.consts import (
     TASK_LOGS_PATH,
     VARIABLE_SENSITIVE_KEY_PATTERNS,
     VARIABLES_PATH,
+)
+from awslabs.mwaa_mcp_server.web_login_client import (
+    invoke_via_web_login,
+    is_private_webserver_access_denied,
 )
 from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
@@ -214,6 +219,37 @@ class AirflowTools:
         try:
             response = client.invoke_rest_api(**kwargs)
         except ClientError as e:
+            if is_private_webserver_access_denied(e):
+                logger.info(
+                    f'invoke_rest_api denied for private webserver on {environment_name}; '
+                    'falling back to CreateWebLoginToken session auth.'
+                )
+                try:
+                    return invoke_via_web_login(
+                        environment_name=environment_name,
+                        method=method,
+                        path=path,
+                        body=body,
+                        query_parameters=query_parameters,
+                        region=region,
+                        profile_name=profile_name,
+                    )
+                except httpx.HTTPStatusError as web_login_error:
+                    status_code = web_login_error.response.status_code
+                    try:
+                        detail = json.dumps(web_login_error.response.json(), default=str)
+                    except ValueError:
+                        detail = web_login_error.response.text or 'no response body'
+                    raise ClientError(
+                        {
+                            'Error': {
+                                'Code': 'RestApiClientException',
+                                'Message': f'Airflow REST API returned HTTP {status_code}: {detail}',
+                            },
+                        },
+                        'invoke_rest_api',
+                    ) from web_login_error
+
             error_code = e.response.get('Error', {}).get('Code', '')
             if error_code == 'RestApiClientException':
                 status_code = e.response.get('RestApiStatusCode', 'unknown')

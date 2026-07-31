@@ -89,6 +89,99 @@ class TestInvokeAirflowApi:
                 path='/dags',
             )
 
+    @pytest.mark.asyncio
+    @patch('awslabs.mwaa_mcp_server.airflow_tools.invoke_via_web_login')
+    @patch('awslabs.mwaa_mcp_server.airflow_tools.get_mwaa_client')
+    async def test_invoke_falls_back_to_web_login_on_private_webserver_denial(
+        self, mock_get_client, mock_web_login, handler_readonly
+    ):
+        mock_client = MagicMock()
+        mock_client.invoke_rest_api.side_effect = ClientError(
+            {
+                'Error': {
+                    'Code': 'AccessDeniedException',
+                    'Message': 'Private webserver environments can only call '
+                    'InvokeRestApi within a VPC.',
+                },
+            },
+            'InvokeRestApi',
+        )
+        mock_get_client.return_value = mock_client
+        mock_web_login.return_value = {'dags': [], 'total_entries': 0}
+
+        response = await handler_readonly._invoke_airflow_api(
+            environment_name='test-env',
+            method='GET',
+            path='/dags',
+            query_parameters={'limit': '10'},
+        )
+
+        assert response == {'dags': [], 'total_entries': 0}
+        mock_web_login.assert_called_once_with(
+            environment_name='test-env',
+            method='GET',
+            path='/dags',
+            body=None,
+            query_parameters={'limit': '10'},
+            region=None,
+            profile_name=None,
+        )
+
+    @pytest.mark.asyncio
+    @patch('awslabs.mwaa_mcp_server.airflow_tools.invoke_via_web_login')
+    @patch('awslabs.mwaa_mcp_server.airflow_tools.get_mwaa_client')
+    async def test_invoke_does_not_fall_back_on_other_access_denied(
+        self, mock_get_client, mock_web_login, handler_readonly
+    ):
+        mock_client = MagicMock()
+        mock_client.invoke_rest_api.side_effect = ClientError(
+            {'Error': {'Code': 'AccessDeniedException', 'Message': 'Not authorized'}},
+            'InvokeRestApi',
+        )
+        mock_get_client.return_value = mock_client
+
+        with pytest.raises(ClientError, match='Not authorized'):
+            await handler_readonly._invoke_airflow_api(
+                environment_name='test-env',
+                method='GET',
+                path='/dags',
+            )
+        mock_web_login.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch('awslabs.mwaa_mcp_server.airflow_tools.invoke_via_web_login')
+    @patch('awslabs.mwaa_mcp_server.airflow_tools.get_mwaa_client')
+    async def test_invoke_web_login_fallback_http_error_wrapped(
+        self, mock_get_client, mock_web_login, handler_readonly
+    ):
+        import httpx
+
+        mock_client = MagicMock()
+        mock_client.invoke_rest_api.side_effect = ClientError(
+            {
+                'Error': {
+                    'Code': 'AccessDeniedException',
+                    'Message': 'Private webserver environments can only call '
+                    'InvokeRestApi within a VPC.',
+                },
+            },
+            'InvokeRestApi',
+        )
+        mock_get_client.return_value = mock_client
+
+        request = httpx.Request('GET', 'https://example.com/api/v1/dags')
+        http_response = httpx.Response(404, json={'title': 'Not Found'}, request=request)
+        mock_web_login.side_effect = httpx.HTTPStatusError(
+            'Not Found', request=request, response=http_response
+        )
+
+        with pytest.raises(ClientError, match='Airflow REST API returned HTTP 404'):
+            await handler_readonly._invoke_airflow_api(
+                environment_name='test-env',
+                method='GET',
+                path='/dags',
+            )
+
 
 class TestListDags:
     @pytest.mark.asyncio
